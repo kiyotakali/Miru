@@ -234,6 +234,14 @@ html, body {
 .pet-close-btn:hover { background: rgba(239,68,68,0.3) !important; color: #fca5a5 !important; }
 .pet-exit-btn:hover { background: rgba(239,68,68,0.5) !important; color: #fca5a5 !important; }
 .pet-layout-active { background: rgba(59,130,246,0.4) !important; color: #93c5fd !important; }
+.pet-model-picker {
+  position: absolute; bottom: 100%; left: 0; right: 0; margin-bottom: 8px;
+  padding: 8px; border-radius: 12px; max-height: 220px; overflow-y: auto;
+  background: rgba(15,23,42,0.95); backdrop-filter: blur(16px);
+  border: 1px solid rgba(255,255,255,0.12); color: #fff; font-size: 0.78rem;
+}
+.pet-model-picker button { display: block; width: 100%; text-align: left; }
+.pet-model-picker button[aria-current="true"] { background: rgba(59,130,246,0.4); }
 
 /* ── Layout edit overlay ── */
 .pet-layout-overlay {
@@ -339,6 +347,7 @@ html, body {
   <button onclick="petScaleWindow(1.1)" title="Larger">+</button>
   <span class="pet-bar-sep"></span>
   <button id="petLayoutBtn" onclick="petToggleLayoutEdit()" title="Adjust model position">&#8982;</button>
+  <button id="petModelBtn" onclick="petToggleModelPicker()" title="Switch model">&#8644;</button>
   <span class="pet-bar-sep"></span>
   <button id="petScreenshotBtn" onclick="petToggleScreenshot()" title="Screenshot observation">&#128247;</button>
   <span class="pet-bar-sep"></span>
@@ -347,6 +356,8 @@ html, body {
   <button class="pet-exit-btn" onclick="petShutdown()" title="Exit ContextLife">&#9211;</button>
   <span class="pet-bar-sep"></span>
   <button onclick="petCollapseToolbar()" title="Collapse">&#9662;</button>
+  <button class="pet-close-btn" onclick="petHideWindow()" title="Hide pet">&times;</button>
+  <div id="petModelPicker" class="pet-model-picker" style="display:none"></div>
 </div>
 
 <!-- Collapsed toolbar dot (OUTSIDE touch layer) -->
@@ -724,17 +735,14 @@ async function _initPetCanvas() {
 }
 
 async function _loadModel(modelUrl, layout) {
-  if (!_petApp || !PIXI.live2d) return;
-
-  // Remove old model
-  if (_petModel) {
-    try { _petApp.stage.removeChild(_petModel); _petModel.destroy(); } catch(e) {}
-    _petModel = null;
-  }
+  if (!_petApp || !PIXI.live2d) throw new Error('Live2D is not ready');
 
   try {
     var model = await PIXI.live2d.Live2DModel.from(modelUrl, { autoInteract: false });
     _petApp.stage.addChild(model);
+    if (_petModel) {
+      try { _petApp.stage.removeChild(_petModel); _petModel.destroy(); } catch(e) {}
+    }
     _petModel = model;
     _petModelInitW = model.width;
     _petModelInitH = model.height;
@@ -754,6 +762,7 @@ async function _loadModel(modelUrl, layout) {
     setTimeout(function() { _captureAvatar(); }, 2000);
   } catch(e) {
     console.warn('[pet] Model load failed:', e);
+    throw e;
   }
 }
 
@@ -762,11 +771,7 @@ function _captureAvatar() {
   // (Left as no-op to keep call sites in _loadModel intact.)
 }
 
-// ── Bundled model loader ──
-// The Live2D model is packaged into the app bundle (assets/live2d/Hiyori)
-// and served by local Flask. No VPS roundtrip, no /api/models/* polling.
-// VPS-side model library endpoints still exist server-side but are not
-// consumed by the client under bundled-mode.
+// ── Model selection and per-user layouts ──
 var BUNDLED_MODEL_ID = 'hiyori-bundled';
 var BUNDLED_MODEL_URL = '/assets/live2d/Hiyori/Hiyori.model3.json';
 var BUNDLED_DEFAULT_LAYOUT = { scale: 0.45, x: 4, y: -377 };
@@ -775,7 +780,7 @@ var BUNDLED_DEFAULT_LAYOUT = { scale: 0.45, x: 4, y: -377 };
 // On a shared device (one DMG, multiple accounts), each user gets their
 // own layout — adjusting the pet doesn't bleed across accounts. Multi-tenant
 // audit 2026-05-08.
-function _layoutStorageKey() {
+function _petUserScope() {
   var token = '';
   try { token = (typeof _clientModeToken !== 'undefined' && _clientModeToken) || localStorage.getItem('miru_auth_token') || ''; }
   catch(e) {}
@@ -783,12 +788,16 @@ function _layoutStorageKey() {
   // When token is missing (very early boot) we fall back to a generic
   // "_anon" scope so we don't accidentally write into the prior user's slot.
   var scope = token ? token.slice(0, 12) : '_anon';
-  return 'miru_pet_layout_' + BUNDLED_MODEL_ID + '_' + scope;
+  return scope;
 }
 
-function _loadLayoutFromStorage() {
+function _layoutStorageKey(modelId) {
+  return 'miru_pet_layout_' + (modelId || _lastModelId || BUNDLED_MODEL_ID) + '_' + _petUserScope();
+}
+
+function _loadLayoutFromStorage(modelId) {
   try {
-    var raw = localStorage.getItem(_layoutStorageKey());
+    var raw = localStorage.getItem(_layoutStorageKey(modelId));
     if (!raw) return null;
     var ly = JSON.parse(raw);
     if (!ly || typeof ly !== 'object') return null;
@@ -801,14 +810,65 @@ function _loadLayoutFromStorage() {
 }
 
 async function _syncModel() {
-  // Idempotent: if already loaded, skip.
-  if (_lastModelId === BUNDLED_MODEL_ID && _petModel) return;
-  _lastModelId = BUNDLED_MODEL_ID;
-  var layout = _loadLayoutFromStorage() || BUNDLED_DEFAULT_LAYOUT;
+  if (_petModel) return;
+  var selected = { id: BUNDLED_MODEL_ID, url: BUNDLED_MODEL_URL };
   try {
-    await _loadModel(BUNDLED_MODEL_URL, layout);
+    var models = await _fetchPetModels();
+    var saved = localStorage.getItem('miru_pet_model_' + _petUserScope());
+    selected = models.find(function(m) { return m.id === saved; }) || selected;
+  } catch(e) { console.warn('[pet] Model list unavailable:', e); }
+  try {
+    await _selectPetModel(selected);
   } catch(e) {
-    console.warn('[pet] Bundled model load failed:', e);
+    // Keep the saved choice: a failed startup load may be transient.
+    if (selected.id !== BUNDLED_MODEL_ID) {
+      try { await _selectPetModel({ id: BUNDLED_MODEL_ID, url: BUNDLED_MODEL_URL }); }
+      catch(err) { console.warn('[pet] Bundled model load failed:', err); }
+    }
+  }
+}
+
+var _modelSwitchBusy = false;
+async function _fetchPetModels() {
+  var response = await fetch('/api/pet/models', { cache: 'no-store' });
+  if (!response.ok) throw new Error('Failed to fetch models');
+  return (await response.json()).models;
+}
+
+async function _selectPetModel(model) {
+  await _loadModel(model.url, _loadLayoutFromStorage(model.id) || BUNDLED_DEFAULT_LAYOUT);
+  _lastModelId = model.id;
+}
+
+async function petToggleModelPicker() {
+  var panel = document.getElementById('petModelPicker');
+  if (panel.style.display !== 'none') { panel.style.display = 'none'; return; }
+  panel.style.display = '';
+  panel.textContent = 'Loading models...';
+  try {
+    var models = await _fetchPetModels();
+    panel.textContent = models.length ? '' : 'No models available';
+    models.forEach(function(model) {
+      var button = document.createElement('button');
+      button.textContent = model.name;
+      button.setAttribute('aria-current', String(model.id === _lastModelId));
+      button.onclick = async function() {
+        if (_modelSwitchBusy) return;
+        _modelSwitchBusy = true;
+        try {
+          await _selectPetModel(model);
+          _write('miru_pet_model_' + _petUserScope(), model.id);
+          panel.style.display = 'none';
+        } catch(e) {
+          console.warn('[pet] Switch model failed:', e);
+          panel.textContent = 'Failed to load model. Close and retry.';
+        } finally { _modelSwitchBusy = false; }
+      };
+      panel.appendChild(button);
+    });
+  } catch(e) {
+    console.warn('[pet] Model list unavailable:', e);
+    panel.textContent = 'Failed to load models';
   }
 }
 
@@ -1129,6 +1189,8 @@ function _updateUI() {
 
   if (topArea) topArea.style.display = _panelExpanded && !_layoutEditMode ? '' : 'none';
   if (bar) bar.style.display = _panelExpanded && _toolbarExpanded && !_layoutEditMode ? '' : 'none';
+  var picker = document.getElementById('petModelPicker');
+  if (picker && bar && bar.style.display === 'none') picker.style.display = 'none';
   if (dot) dot.style.display = _panelExpanded && !_toolbarExpanded && !_layoutEditMode ? '' : 'none';
   if (overlay) overlay.style.display = _layoutEditMode ? '' : 'none';
 }
@@ -1444,17 +1506,20 @@ function petOpenWeb() {
   });
 }
 
+var _dismissTimer = null;
 function petHideWindow() {
   var neverShow = _readBool('contextlife.pet.dismissNeverShow', false);
   if (!neverShow) {
     document.getElementById('petDismissOverlay').style.display = '';
-    setTimeout(function() { petConfirmDismiss(); }, 3500);
+    clearTimeout(_dismissTimer);
+    _dismissTimer = setTimeout(petConfirmDismiss, 3500);
     return;
   }
   _invoke('hide_airi_window').catch(function(){});
 }
 
 function petConfirmDismiss() {
+  clearTimeout(_dismissTimer);
   document.getElementById('petDismissOverlay').style.display = 'none';
   _write('contextlife.pet.dismissNeverShow', document.getElementById('petDismissNeverShow').checked ? '1' : '0');
   _invoke('hide_airi_window').catch(function(){});
@@ -1544,7 +1609,7 @@ function _onLayoutWheel(e) {
 }
 
 function _saveLayout() {
-  // Bundled-model mode: layout is purely client-local, persisted to
+  // Layout is purely client-local, persisted to
   // localStorage. No VPS roundtrip — each user on this device has their
   // own pet placement (key includes token-hash; see _layoutStorageKey).
   if (!_lastModelId) return;
@@ -1601,7 +1666,7 @@ function _updatePassThrough(localX, localY, insideWindow) {
     return;
   }
 
-  var interactive = false;
+  var interactive = document.getElementById('petDismissOverlay').style.display !== 'none';
 
   // Check model bounds (always active)
   if (_petModel
@@ -1628,6 +1693,11 @@ function _updatePassThrough(localX, localY, insideWindow) {
     if (bar && bar.style.display !== 'none') {
       var r2 = bar.getBoundingClientRect();
       if (localX >= r2.left && localX <= r2.right && localY >= r2.top && localY <= r2.bottom) interactive = true;
+      var picker = document.getElementById('petModelPicker');
+      if (picker.style.display !== 'none') {
+        var r4 = picker.getBoundingClientRect();
+        if (localX >= r4.left && localX <= r4.right && localY >= r4.top && localY <= r4.bottom) interactive = true;
+      }
     }
   }
 

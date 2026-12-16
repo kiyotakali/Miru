@@ -7,6 +7,7 @@ import threading
 import time
 import hmac
 from datetime import datetime
+from urllib.parse import quote
 
 # --- Auto-install missing Python packages BEFORE any third-party import ---
 if __name__ == "__main__":
@@ -3501,6 +3502,37 @@ def serve_live2d_model(filename):
     base = getattr(sys, "_MEIPASS", os.path.dirname(__file__))
     live2d_dir = os.path.join(base, "assets", "live2d")
     return send_from_directory(live2d_dir, filename)
+
+
+@app.route("/api/pet/models", methods=["GET"])
+def api_pet_models():
+    import model_library
+
+    base = getattr(sys, "_MEIPASS", os.path.dirname(__file__))
+    live2d_dir = os.path.join(base, "assets", "live2d")
+    models = []
+    if os.path.isdir(live2d_dir):
+        for folder in sorted(os.listdir(live2d_dir)):
+            folder_path = os.path.join(live2d_dir, folder)
+            if not os.path.isdir(folder_path):
+                continue
+            for filename in sorted(os.listdir(folder_path)):
+                if (filename.endswith((".model3.json", ".model.json"))
+                        and os.path.isfile(os.path.join(folder_path, filename))):
+                    models.append({
+                        "id": "hiyori-bundled" if folder == "Hiyori" else "bundled:" + folder,
+                        "name": folder,
+                        "url": "/assets/live2d/" + quote(folder, safe="") + "/" + quote(filename, safe=""),
+                        "source": "bundled",
+                    })
+                    break
+    for model in model_library.list_models():
+        local_path = (model.get("local_path") or "").replace("\\", "/")
+        url = "/data/" + quote(local_path, safe="/") if local_path else model.get("source_url")
+        if url:
+            models.append({"id": model["id"], "name": model.get("name", model["id"]),
+                           "url": url, "source": "library"})
+    return jsonify({"models": models})
 
 
 # ===== Per-Model Persona Endpoints =====
